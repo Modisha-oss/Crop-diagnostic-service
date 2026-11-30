@@ -1,11 +1,16 @@
 import os
 import time
 import json
+import uuid
 import warnings
+from datetime import datetime, timezone
+from typing import Optional
+
 import requests
 import resend
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 
 from google import genai
 from google.genai import types
@@ -30,6 +35,14 @@ app = FastAPI(
     version="1.9"
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 # ============================================================
 # ENVIRONMENT VARIABLES
@@ -41,10 +54,11 @@ KOBO_TOKEN = os.environ.get("KOBO_TOKEN")
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY")
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
+SUPABASE_BUCKET = os.environ.get("SUPABASE_BUCKET", "crop-images")
 RUNPOD_TEXT_URL = os.environ.get("RUNPOD_TEXT_URL")
 
 SENDER_EMAIL = os.environ.get(
-    "SENDER_EMAIL", 
+    "SENDER_EMAIL",
     "Modisha Crop Diagnostics <reports@modisha-agri.co.za>"
 )
 
@@ -87,10 +101,6 @@ else:
 # ============================================================
 
 def flatten_kobo_payload(payload_dict, parent_key=''):
-    """
-    Recursively flattens KoboToolbox and Jotform payloads
-    so nested groups and unique field names can be matched easily.
-    """
     items = []
     if isinstance(payload_dict, dict):
         for k, v in payload_dict.items():
@@ -114,7 +124,6 @@ def flatten_kobo_payload(payload_dict, parent_key=''):
 # ============================================================
 
 def parse_jotform_list(val):
-    """Safely parses Jotform Configurable List data whether it arrives as a list, dict, or JSON string."""
     if isinstance(val, list):
         return val
     if isinstance(val, str):
@@ -126,7 +135,7 @@ def parse_jotform_list(val):
                     return parsed
                 elif isinstance(parsed, dict):
                     return [parsed]
-            except:
+            except Exception:
                 pass
     return []
 
@@ -138,7 +147,7 @@ def parse_jotform_list(val):
 def sanitize_email(raw_val: str) -> str:
     if not raw_val or not isinstance(raw_val, str):
         return ""
-    
+
     val = raw_val.strip()
 
     if "@" in val and "." in val:
@@ -159,6 +168,39 @@ def sanitize_email(raw_val: str) -> str:
 
 
 # ============================================================
+# HELPER: UPLOAD IMAGE TO SUPABASE STORAGE
+# ============================================================
+
+def upload_image_to_supabase(
+    image_bytes: bytes,
+    filename: Optional[str],
+    content_type: Optional[str]
+) -> Optional[str]:
+    if not supabase_client or not image_bytes:
+        return None
+
+    try:
+        ext = os.path.splitext(filename or "")[1].lower() or ".jpg"
+        object_path = f"diagnostics/{datetime.now(timezone.utc).strftime('%Y/%m/%d')}/{uuid.uuid4().hex}{ext}"
+
+        supabase_client.storage.from_(SUPABASE_BUCKET).upload(
+            path=object_path,
+            file=image_bytes,
+            file_options={"content-type": content_type or "image/jpeg", "upsert": "false"},
+        )
+
+        public_url = supabase_client.storage.from_(SUPABASE_BUCKET).get_public_url(object_path)
+        if isinstance(public_url, str):
+            return public_url
+        if isinstance(public_url, dict):
+            return public_url.get("publicUrl") or public_url.get("public_url")
+        return getattr(public_url, "public_url", None)
+    except Exception as error:
+        print("--> Supabase Storage upload error:", type(error).__name__, str(error))
+        return None
+
+
+# ============================================================
 # SAVE TO SUPABASE DATABASE (SITE ISSUES)
 # ============================================================
 
@@ -172,9 +214,9 @@ def save_report_to_supabase(
     weekly_observation: str,
     diagnostic_report: str,
     ai_engine_used: str,
-    status: str = "resolved"
+    status: str = "resolved",
+    image_url: Optional[str] = None,
 ):
-
     print()
     print("==========================================")
     print("        SUPABASE DATABASE SAVE STARTED")
@@ -197,8 +239,10 @@ def save_report_to_supabase(
             "observation": weekly_observation,
             "diagnostic_report": diagnostic_report,
             "ai_engine": ai_engine_used,
-            "status": status
+            "status": status,
         }
+        if image_url:
+            data["image_url"] = image_url
 
         response = supabase_client.table("farm_reports").insert(data).execute()
 
@@ -209,6 +253,16 @@ def save_report_to_supabase(
         print("Record Data:", response.data)
 
     except Exception as error:
+        # Retry without image_url if the farm_reports table doesn't have an image_url column yet
+        if image_url and "image_url" in str(error).lower():
+            try:
+                data.pop("image_url", None)
+                response = supabase_client.table("farm_reports").insert(data).execute()
+                print("--> Saved record without image_url column:", response.data)
+                return
+            except Exception as retry_err:
+                error = retry_err
+
         print()
         print("==========================================")
         print("       SUPABASE RECORD SAVE ERROR")
@@ -247,7 +301,6 @@ def save_weekly_report_to_supabase(payload: dict):
             elif "region" in k_lower or "location" in k_lower or "province" in k_lower or "area" in k_lower:
                 region = val.strip()
 
-        # 1. Insert Main Weekly Site Report
         main_report_data = {
             "site_location": site_location,
             "region": region
@@ -286,7 +339,6 @@ def save_weekly_report_to_supabase(payload: dict):
                     f_item = flatten_kobo_payload(item)
                     keys_string = " ".join([str(k).lower() for k in f_item.keys()])
 
-                    # Check for Seedlings
                     if any(kw in keys_string for kw in ["seedling", "quantity", "qty"]):
                         receipt_date, seedlings_type, qty = "Not specified", "Not specified", 0
                         for k, v in f_item.items():
@@ -298,7 +350,7 @@ def save_weekly_report_to_supabase(payload: dict):
                             elif "quantity" in kl or "qty" in kl:
                                 try:
                                     qty = int(v)
-                                except:
+                                except Exception:
                                     qty = 0
                         seedling_records.append({
                             "report_id": report_id,
@@ -307,7 +359,6 @@ def save_weekly_report_to_supabase(payload: dict):
                             "quantity_received": qty
                         })
 
-                    # Check for Donations
                     elif any(kw in keys_string for kw in ["donation", "donated", "beneficiary", "organization", "contact"]):
                         d_date, veg_type, qty_donated, orgs, org_name, direct_b, contacts, indirect_b = "Not specified", "Not specified", 0.0, "", "", 0, "", 0
                         for k, v in f_item.items():
@@ -319,7 +370,7 @@ def save_weekly_report_to_supabase(payload: dict):
                             elif "quantity" in kl or "donated" in kl:
                                 try:
                                     qty_donated = float(v)
-                                except:
+                                except Exception:
                                     qty_donated = 0.0
                             elif "organizations" in kl and "name" not in kl:
                                 orgs = str(v)
@@ -328,14 +379,14 @@ def save_weekly_report_to_supabase(payload: dict):
                             elif "direct" in kl:
                                 try:
                                     direct_b = int(v)
-                                except:
+                                except Exception:
                                     direct_b = 0
                             elif "contact" in kl:
                                 contacts = str(v)
                             elif "indirect" in kl:
                                 try:
                                     indirect_b = int(v)
-                                except:
+                                except Exception:
                                     indirect_b = 0
                         donation_records.append({
                             "report_id": report_id,
@@ -349,7 +400,6 @@ def save_weekly_report_to_supabase(payload: dict):
                             "indirect_beneficiaries": indirect_b
                         })
 
-                    # Check for Sales
                     elif any(kw in keys_string for kw in ["sold", "price", "sales"]):
                         s_date, veg_type, qty_sold, unit_price = "Not specified", "Not specified", 0.0, 0.0
                         for k, v in f_item.items():
@@ -361,12 +411,12 @@ def save_weekly_report_to_supabase(payload: dict):
                             elif "quantity" in kl or "sold" in kl:
                                 try:
                                     qty_sold = float(v)
-                                except:
+                                except Exception:
                                     qty_sold = 0.0
                             elif "price" in kl:
                                 try:
                                     unit_price = float(v)
-                                except:
+                                except Exception:
                                     unit_price = 0.0
                         sales_records.append({
                             "report_id": report_id,
@@ -411,7 +461,6 @@ def send_email_message(
     seedling_crop_type: str,
     diagnostic_report: str
 ):
-
     print()
     print("==========================================")
     print("          EMAIL PROCESS STARTED")
@@ -477,7 +526,6 @@ def send_email_message(
 # ============================================================
 
 def download_kobo_media(download_url: str):
-
     print()
     print("==========================================")
     print("        MEDIA DOWNLOAD STARTED")
@@ -515,7 +563,6 @@ def download_kobo_media(download_url: str):
 # ============================================================
 
 def generate_report_groq(prompt_text: str):
-
     if not groq_client:
         print("--> Groq client not configured. Skipping Groq execution.")
         return None
@@ -555,11 +602,10 @@ def generate_report_groq(prompt_text: str):
 
 
 # ============================================================
-# GENERATE REPORT WITH GEMINI (FALLBACK)
+# GENERATE REPORT WITH GEMINI (FALLBACK / VISION)
 # ============================================================
 
 def generate_report_gemini(prompt_text: str, image_parts: list):
-
     if not gemini_client:
         print("--> Gemini client not configured. Skipping Gemini execution.")
         return None
@@ -594,9 +640,6 @@ def generate_report_gemini(prompt_text: str, image_parts: list):
 # ============================================================
 
 def generate_report_runpod(prompt_text: str):
-    """
-    Calls the custom Modisha-Engine text model hosted on RunPod using the dynamic proxy URL.
-    """
     if not RUNPOD_TEXT_URL:
         print("--> RunPod URL (RUNPOD_TEXT_URL) not configured. Skipping RunPod execution.")
         return None
@@ -628,7 +671,7 @@ def generate_report_runpod(prompt_text: str):
         try:
             print(f"--> Calling RunPod Modisha-Engine (Attempt {attempt}/{max_retries}): {endpoint_url}")
             response = requests.post(endpoint_url, json=payload, verify=False, timeout=30)
-            
+
             if response.status_code == 200:
                 data = response.json()
                 if "choices" in data and len(data["choices"]) > 0:
@@ -644,11 +687,107 @@ def generate_report_runpod(prompt_text: str):
 
 
 # ============================================================
-# PROCESS FARM REPORT (SITE ISSUES)
+# CORE DIAGNOSTIC PIPELINE (SHARED BY STREAMLIT & WEBHOOKS)
+# ============================================================
+
+def run_diagnostic_pipeline(
+    sender_email: str,
+    site_name: str,
+    region_location: str,
+    date_planted: str,
+    soil_type: str,
+    seedling_crop_type: str,
+    weekly_observation: str,
+    image_parts: Optional[list] = None,
+    image_url: Optional[str] = None,
+) -> dict:
+    clean_email = sanitize_email(sender_email)
+    parts = image_parts or []
+
+    prompt_text = f"""
+You are an agricultural expert helping smallholder farmers in South Africa.
+Analyze the following site issue report, soil parameters, and crop data.
+
+SITE / FARM NAME: {site_name}
+DATE PLANTED: {date_planted}
+SOIL TYPE: {soil_type}
+SEEDLING/CROP TYPE: {seedling_crop_type}
+FARM LOCATION / REGION: {region_location}
+FIELD OBSERVATION / ISSUE REPORTED: {weekly_observation}
+
+TASK:
+Provide a comprehensive agricultural assessment.
+Reference the site name ({site_name}) and tailor your diagnostic advice specifically to {region_location} in South Africa.
+"""
+
+    diagnostic_report = None
+    ai_engine_used = ""
+    submission_status = "resolved"
+
+    # If an image is attached, try Gemini first so it can inspect the photo; otherwise try Groq first
+    if parts:
+        diagnostic_report = generate_report_gemini(prompt_text, parts)
+        if diagnostic_report:
+            ai_engine_used = "Gemini (gemini-3.6-flash)"
+
+    if not diagnostic_report:
+        diagnostic_report = generate_report_groq(prompt_text)
+        if diagnostic_report:
+            ai_engine_used = "Groq (llama-3.1-8b-instant)"
+
+    if not diagnostic_report and not parts:
+        diagnostic_report = generate_report_gemini(prompt_text, parts)
+        if diagnostic_report:
+            ai_engine_used = "Gemini (gemini-3.6-flash)"
+
+    if not diagnostic_report:
+        diagnostic_report = generate_report_runpod(prompt_text)
+        if diagnostic_report:
+            ai_engine_used = "RunPod (Qwen/Qwen3-0.6B)"
+
+    if not diagnostic_report:
+        submission_status = "pending_manual_review"
+        diagnostic_report = "Report generation delayed. All automated AI models are currently offline. Queued for manual processing."
+        ai_engine_used = "Queued for Manual Review"
+
+    save_report_to_supabase(
+        sender_email=clean_email,
+        site_name=site_name,
+        region_location=region_location,
+        date_planted=date_planted,
+        soil_type=soil_type,
+        seedling_crop_type=seedling_crop_type,
+        weekly_observation=weekly_observation,
+        diagnostic_report=diagnostic_report,
+        ai_engine_used=ai_engine_used,
+        status=submission_status,
+        image_url=image_url,
+    )
+
+    if clean_email and submission_status == "resolved":
+        send_email_message(
+            clean_email,
+            site_name,
+            region_location,
+            soil_type,
+            seedling_crop_type,
+            diagnostic_report,
+        )
+
+    return {
+        "status": "ok",
+        "ai_engine": ai_engine_used,
+        "image_url": image_url,
+        "diagnostic_report": diagnostic_report,
+        "submission_status": submission_status,
+    }
+
+
+# ============================================================
+# PROCESS FARM REPORT (KOBO & JOTFORM WEBHOOKS)
 # ============================================================
 
 def process_farm_report(payload: dict):
-
     print()
     print("==========================================")
     print("         NEW FARM REPORT RECEIVED")
@@ -691,7 +830,6 @@ def process_farm_report(payload: dict):
         if geo and isinstance(geo, list) and len(geo) >= 2:
             region_location = f"GPS: {geo[0]}, {geo[1]}"
 
-    # Extract attached images from Jotform or Kobo
     def extract_image_urls(data):
         urls = []
         if isinstance(data, list):
@@ -723,68 +861,16 @@ def process_farm_report(payload: dict):
             except Exception as error:
                 print("--> Failed to format image part:", str(error))
 
-    prompt_text = f"""
-You are an agricultural expert helping smallholder farmers in South Africa.
-Analyze the following site issue report, soil parameters, and crop data.
-
-SITE / FARM NAME: {site_name}
-DATE PLANTED: {date_planted}
-SOIL TYPE: {soil_type}
-SEEDLING/CROP TYPE: {seedling_crop_type}
-FARM LOCATION / REGION: {region_location}
-FIELD OBSERVATION / ISSUE REPORTED: {weekly_observation}
-
-TASK:
-Provide a comprehensive agricultural assessment. 
-Reference the site name ({site_name}) and tailor your diagnostic advice specifically to {region_location} in South Africa.
-"""
-
-    diagnostic_report = None
-    ai_engine_used = ""
-    submission_status = "resolved"
-
-    # Tier 1: Groq AI
-    diagnostic_report = generate_report_groq(prompt_text)
-    if diagnostic_report:
-        ai_engine_used = "Groq (llama-3.1-8b-instant)"
-    else:
-        # Tier 2: Gemini AI
-        diagnostic_report = generate_report_gemini(prompt_text, image_parts)
-        if diagnostic_report:
-            ai_engine_used = "Gemini (gemini-3.6-flash)"
-        else:
-            # Tier 3: RunPod Text Engine
-            diagnostic_report = generate_report_runpod(prompt_text)
-            if diagnostic_report:
-                ai_engine_used = "RunPod (Qwen/Qwen3-0.6B)"
-            else:
-                submission_status = "pending_manual_review"
-                diagnostic_report = "Report generation delayed. All automated AI models are currently offline. Queued for manual processing."
-                ai_engine_used = "Queued for Manual Review"
-
-    if diagnostic_report:
-        save_report_to_supabase(
-            sender_email=sender_email,
-            site_name=site_name,
-            region_location=region_location,
-            date_planted=date_planted,
-            soil_type=soil_type,
-            seedling_crop_type=seedling_crop_type,
-            weekly_observation=weekly_observation,
-            diagnostic_report=diagnostic_report,
-            ai_engine_used=ai_engine_used,
-            status=submission_status
-        )
-
-        if sender_email and submission_status == "resolved":
-            send_email_message(
-                sender_email,
-                site_name,
-                region_location,
-                soil_type,
-                seedling_crop_type,
-                diagnostic_report
-            )
+    run_diagnostic_pipeline(
+        sender_email=sender_email,
+        site_name=site_name,
+        region_location=region_location,
+        date_planted=date_planted,
+        soil_type=soil_type,
+        seedling_crop_type=seedling_crop_type,
+        weekly_observation=weekly_observation,
+        image_parts=image_parts,
+    )
 
 
 # ============================================================
@@ -812,20 +898,77 @@ def health():
     }
 
 
+@app.post("/api/diagnose")
+async def api_diagnose(
+    site_name: str = Form(...),
+    region_location: str = Form(...),
+    date_planted: str = Form("Not specified"),
+    soil_type: str = Form("Not specified"),
+    seedling_crop_type: str = Form(...),
+    weekly_observation: str = Form(...),
+    farmer_email: str = Form(""),
+    image: Optional[UploadFile] = File(None),
+):
+    try:
+        image_parts = []
+        image_url: Optional[str] = None
+
+        if image is not None and image.filename:
+            img_bytes = await image.read()
+            if img_bytes:
+                img_mime = image.content_type or "image/jpeg"
+                image_parts.append(types.Part.from_bytes(data=img_bytes, mime_type=img_mime))
+                image_url = upload_image_to_supabase(
+                    image_bytes=img_bytes,
+                    filename=image.filename,
+                    content_type=img_mime,
+                )
+
+        return run_diagnostic_pipeline(
+            sender_email=farmer_email,
+            site_name=site_name.strip(),
+            region_location=region_location.strip(),
+            date_planted=date_planted.strip() or "Not specified",
+            soil_type=soil_type.strip() or "Not specified",
+            seedling_crop_type=seedling_crop_type.strip(),
+            weekly_observation=weekly_observation.strip(),
+            image_parts=image_parts,
+            image_url=image_url,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/reports")
+def api_reports(site_name: Optional[str] = None, limit: int = 50):
+    if not supabase_client:
+        raise HTTPException(status_code=500, detail="Supabase is not configured on the backend.")
+
+    try:
+        query = supabase_client.table("farm_reports").select("*")
+        if site_name and site_name.strip():
+            query = query.ilike("site_name", f"%{site_name.strip()}%")
+        try:
+            res = query.order("id", desc=True).limit(limit).execute()
+        except Exception:
+            res = query.limit(limit).execute()
+        return {"reports": res.data or []}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 @app.post("/webhook/kobo")
 @app.post("/webhook")
 async def handle_webhook(request: Request):
     payload = {}
     body_bytes = await request.body()
 
-    # 1. Try loading body bytes as JSON directly
     if body_bytes:
         try:
             payload = json.loads(body_bytes.decode("utf-8"))
         except Exception:
             pass
 
-    # 2. If not JSON, try parsing via FastAPI form data
     if not payload:
         try:
             form_data = await request.form()
@@ -833,7 +976,6 @@ async def handle_webhook(request: Request):
         except Exception:
             pass
 
-    # 3. Fallback: Parse raw form-urlencoded bytes manually if body exists
     if not payload and body_bytes:
         try:
             from urllib.parse import parse_qs
@@ -842,7 +984,6 @@ async def handle_webhook(request: Request):
         except Exception:
             pass
 
-    # 4. Parse Jotform's nested rawRequest string if available
     if isinstance(payload, dict) and "rawRequest" in payload:
         raw_req = payload["rawRequest"]
         if isinstance(raw_req, str):
@@ -855,113 +996,23 @@ async def handle_webhook(request: Request):
         print("--> Warning: Received empty or unparseable webhook payload. Raw body length:", len(body_bytes), flush=True)
         return {"status": "error", "message": "Payload was empty or unparseable"}
 
-    # DEBUG LOGS: Print out what Jotform sent so you can see keys
     print(f"--> Incoming Webhook Payload Keys: {list(payload.keys())}", flush=True)
-    
+
     flat_payload = flatten_kobo_payload(payload)
     print(f"--> Incoming Flattened Payload: {flat_payload}", flush=True)
 
-    # Extract all report type selections (supports checkboxes / lists / comma-separated strings)
     report_types = []
     for k, v in flat_payload.items():
         if "report" in k.lower() or "type" in k.lower() or "choice" in k.lower():
             if isinstance(v, list):
                 report_types.extend([str(item).lower() for item in v])
-            elif isinstance(v, str):
-                parts = [p.strip().lower() for p in v.split(",")]
-                report_types.extend(parts)
+            elif v:
+                report_types.extend([part.strip().lower() for part in str(v).split(",") if part.strip()])
 
-    print(f"--> Incoming Webhook Submission | Detected Report Types: {report_types}", flush=True)
-
-    processed_actions = []
-
-    # 1. ROUTE WEEKLY SITE REPORTING -> RELATIONAL TABLES
-    if any("weekly" in rt for rt in report_types):
+    combined_types = " ".join(report_types)
+    if "weekly" in combined_types:
         save_weekly_report_to_supabase(payload)
-        processed_actions.append("Weekly Site Reporting saved to relational tables")
-
-    # 2. ROUTE SITE ISSUES -> FARM_REPORTS (AI PIPELINE)
-    if any("issue" in rt for rt in report_types):
+    else:
         process_farm_report(payload)
-        processed_actions.append("Site Issues processed through AI pipeline and saved to farm_reports")
 
-    # Fallback if Report_type unique name wasn't detected: execute default pipeline
-    if not processed_actions:
-        print("--> Fallback: No specific Report_type matched, routing payload to process_farm_report", flush=True)
-        process_farm_report(payload)
-        processed_actions.append("Processed via default farm report pipeline")
-
-    return {
-        "status": "success",
-        "message": " | ".join(processed_actions)
-    }
-
-
-@app.post("/process-queue")
-def process_pending_queue():
-    if not supabase_client:
-        raise HTTPException(status_code=500, detail="Supabase client is not configured.")
-    
-    if not RUNPOD_TEXT_URL:
-        raise HTTPException(status_code=400, detail="RunPod URL (RUNPOD_TEXT_URL) is missing.")
-
-    try:
-        res = supabase_client.table("farm_reports").select("*").eq("status", "pending_manual_review").execute()
-        pending_records = res.data
-
-        if not pending_records:
-            return {"status": "success", "message": "Queue is empty. No pending submissions found."}
-
-        processed_count = 0
-        for item in pending_records:
-            record_id = item.get("id")
-            site_name = item.get("site_name")
-            region_location = item.get("region_location")
-            soil_type = item.get("soil_type")
-            crop_type = item.get("crop_type")
-            weekly_observation = item.get("observation")
-            farmer_email = item.get("farmer_email")
-            date_planted = item.get("date_planted", "Not specified")
-
-            prompt_text = f"""
-You are an agricultural expert helping smallholder farmers in South Africa.
-Analyze the following site issue report, soil parameters, and crop data.
-
-SITE / FARM NAME: {site_name}
-DATE PLANTED: {date_planted}
-SOIL TYPE: {soil_type}
-SEEDLING/CROP TYPE: {crop_type}
-FARM LOCATION / REGION: {region_location}
-FIELD OBSERVATION / ISSUE REPORTED: {weekly_observation}
-"""
-
-            report = generate_report_runpod(prompt_text)
-
-            if report:
-                ai_engine_used = "RunPod (Qwen/Qwen3-0.6B) [Queued Batch]"
-                
-                supabase_client.table("farm_reports").update({
-                    "diagnostic_report": report,
-                    "ai_engine": ai_engine_used,
-                    "status": "resolved"
-                }).eq("id", record_id).execute()
-
-                if farmer_email:
-                    send_email_message(
-                        to_email=farmer_email,
-                        site_name=site_name,
-                        region_location=region_location,
-                        soil_type=soil_type,
-                        seedling_crop_type=crop_type,
-                        diagnostic_report=report
-                    )
-
-                processed_count += 1
-
-        return {
-            "status": "success", 
-            "message": f"Successfully processed {processed_count} pending submissions using RunPod."
-        }
-
-    except Exception as error:
-        raise HTTPException(status_code=500, detail=f"Error processing queue: {str(error)}")
+    return {"status": "received"}
